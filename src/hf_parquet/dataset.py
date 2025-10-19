@@ -9,24 +9,35 @@ import threading
 from contextlib import contextmanager
 
 logger = logging.getLogger(__name__)
-logger.setLevel(logging.DEBUG)
 
 class Task:
     def __init__(self, fn, *args, **kwargs):
         self.work_tuple = (fn, args, kwargs)
         self.task_name = fn.__name__
+
         self.complete = False
     
-    def __call__(self):
+    def __call__(self, retries=0):
         if not self.complete:
             t0 = time.time()
             fn, args, kwargs = self.work_tuple
-            result = fn(*args, **kwargs) 
+            for i in range(retries+1):
+                try:
+                    result = fn(*args, **kwargs) 
+                    self.failed = False
+                    self.complete = True
+                    self.result = result
+                    break
+                except Exception:
+                    continue
+
+            if not self.complete:
+                self.failed = True
+                self.complete = True
+                self.result = None
             t1 = time.time()
             tt = t1 - t0
             logger.debug(f'{self.task_name} - {tt:.2f}s')
-            self.result = result
-            self.complete = True
 
         return self.result
 
@@ -53,12 +64,13 @@ def prefetch(iterable, stop_event, n=2):
     
     def worker():
         logger.debug('prefetch worker started')
-        for item in iterable:
+        for task in iterable:
             if stop_event.is_set():
                 break
-            if isinstance(item, Task):
-                item = item()
-            flag_aware_put(q, item, stop_event, timeout)
+            task()
+            if task.failed:
+                continue
+            flag_aware_put(q, task.result, stop_event, timeout)
         flag_aware_put(q, None, stop_event, timeout)
         logger.debug('prefetch worker stopped')
 
@@ -93,38 +105,31 @@ def parquets_to_tables(parquets):
 
 def tables_to_items(tables):
     for table in tables:
-        pylist = Task(table.to_pylist)()
+        pylist = table.to_pylist()
         for item in pylist:
             yield item
 
 def preprocess_items(items, preprocess_fn):
     for item in items:
         if preprocess_fn:
-            item = Task(preprocess_fn, item)()
+            item = preprocess_fn(item)
 
         yield item 
 
 def filter_files(files, filter_fn):
     for path in files:
         if filter_fn:
-            keep = Task(filter_fn, path)()
+            keep = filter_fn(path)
         else:
             keep = True
         
         if keep:
             yield path
 
-@contextmanager
-def load_as_iterable(repo_id, filter_fn=None, sort_fn=None, preprocess_fn=None):
+def get_files(repo_id, filter_fn=None, sort_fn=None):
     t0 = time.time()
     glob_pattern = f'datasets/{repo_id}/**/*.parquet'
     fs = HfFileSystem()
-    stop_event = threading.Event()    
-
-    def handle_sigint(signum, frame):
-        stop_event.set()
-        sys.exit(1)
-    signal.signal(signal.SIGINT, handle_sigint)
 
     logger.debug(f'Enumerating parquet files: {glob_pattern}')
 
@@ -137,13 +142,24 @@ def load_as_iterable(repo_id, filter_fn=None, sort_fn=None, preprocess_fn=None):
 
     files = list(files)
     t1 = time.time()
+    return files
 
+@contextmanager
+def load_as_iterable(
+        repo_id, 
+        filter_fn=None, sort_fn=None, preprocess_fn=None, n_prefetch=1):
+
+    stop_event = threading.Event()    
+    def handle_sigint(signum, frame):
+        stop_event.set()
+    signal.signal(signal.SIGINT, handle_sigint)
+
+    files = get_files(repo_id, filter_fn=filter_fn, sort_fn=sort_fn)
     parquets = files_to_parquets(files)
-    parquets = prefetch(parquets, stop_event, n=3)
+    parquets = prefetch(parquets, stop_event, n=n_prefetch)
     tables = parquets_to_tables(parquets)
-    tables = prefetch(tables, stop_event, n=3)
+    tables = prefetch(tables, stop_event, n=n_prefetch)
     items = tables_to_items(tables)
-    items = prefetch(items, stop_event, n=2000)
     items = preprocess_items(items, preprocess_fn)
     
     try:
